@@ -202,11 +202,93 @@ let flushTimer = null;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-async function upsertOnce(data) {
-  const { error } = await supabase
-    .from('app_data')
-    .upsert({ key: ROW_KEY, value: data, updated_at: new Date().toISOString() });
-  if (error) throw error;
+// ---- Дельта-синхронизация ----
+// Раньше upsertOnce() отправлял в Supabase ВСЮ базу одной строкой при каждом изменении
+// (каждая сдача теста = мегабайты исходящего трафика → лимит Render 5 ГБ быстро исчерпывался).
+// Теперь база хранится «кусками»: одна строка app_data на каждую запись верхнего уровня
+// (key = 'db2:<коллекция>:<id>', например одна сессия, один тест, одна компания).
+// При сохранении сравниваются хэши и в Supabase уходят ТОЛЬКО изменившиеся куски.
+// Старая строка key='db' остаётся нетронутой как резервная копия до миграции.
+const CHUNK_PREFIX = 'db2:';
+const CHUNK_MARKER = CHUNK_PREFIX + '__ready';   // пишется последним: «миграция завершена»
+const BATCH_BYTES = 3 * 1024 * 1024;
+const BATCH_ROWS = 50;
+const crypto = require('crypto');
+const lastSent = new Map();                      // ключ куска -> хэш последней подтверждённой версии
+
+const hashOf = (str) => crypto.createHash('sha1').update(str).digest('hex');
+const isPlainObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+
+function buildChunks(data) {
+  const chunks = new Map(); // key -> { row, json, hash }
+  for (const k of Object.keys(data)) {
+    const v = data[k];
+    if (isPlainObj(v)) {
+      for (const id of Object.keys(v)) {
+        const value = { k, id, v: v[id] };
+        const json = JSON.stringify(value);
+        chunks.set(CHUNK_PREFIX + k + ':' + id, { value, size: json.length, hash: hashOf(json) });
+      }
+    } else if (v !== undefined) {
+      const value = { k, whole: true, v };
+      const json = JSON.stringify(value);
+      chunks.set(CHUNK_PREFIX + k, { value, size: json.length, hash: hashOf(json) });
+    }
+  }
+  return chunks;
+}
+
+function assembleChunks(rows) {
+  const d = {};
+  for (const r of rows) {
+    const x = r.value;
+    if (!x || typeof x.k !== 'string') continue;
+    if (x.whole) { d[x.k] = x.v; continue; }
+    if (!isPlainObj(d[x.k])) d[x.k] = {};
+    d[x.k][x.id] = x.v;
+  }
+  return normalize(d);
+}
+
+async function syncChunks(data) {
+  const chunks = buildChunks(data);
+  const changed = [];
+  for (const [key, c] of chunks) if (lastSent.get(key) !== c.hash) changed.push(key);
+  const removed = [];
+  for (const key of lastSent.keys()) if (!chunks.has(key)) removed.push(key);
+  if (!changed.length && !removed.length) return;
+
+  // пачки по размеру, чтобы один запрос не вышел слишком тяжёлым
+  let batch = [], bytes = 0;
+  const flushBatch = async () => {
+    if (!batch.length) return;
+    const rows = batch.map(key => ({ key, value: chunks.get(key).value, updated_at: new Date().toISOString() }));
+    const { error } = await supabase.from('app_data').upsert(rows);
+    if (error) throw error;
+    for (const key of batch) lastSent.set(key, chunks.get(key).hash);
+    batch = []; bytes = 0;
+  };
+  for (const key of changed) {
+    const sz = chunks.get(key).size;
+    if (batch.length && (bytes + sz > BATCH_BYTES || batch.length >= BATCH_ROWS)) await flushBatch();
+    batch.push(key); bytes += sz;
+  }
+  await flushBatch();
+
+  for (let i = 0; i < removed.length; i += 100) {
+    const part = removed.slice(i, i + 100);
+    const { error } = await supabase.from('app_data').delete().in('key', part);
+    if (error) throw error;
+    part.forEach(k => lastSent.delete(k));
+  }
+}
+
+// Все отправки идут по очереди (finalFlush, фоновая досылка и обычное сохранение не пересекаются).
+let syncChain = Promise.resolve();
+function upsertOnce(data) {
+  const p = syncChain.then(() => syncChunks(data));
+  syncChain = p.catch(() => {});
+  return p;
 }
 
 async function persistToSupabase(data) {
@@ -293,25 +375,49 @@ function ensureFlusher() {
   }, 15000);
 }
 
+async function loadChunkRows() {
+  const rows = [];
+  const PAGE = 100;
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from('app_data').select('key,value')
+      .like('key', CHUNK_PREFIX + '%').order('key')
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < PAGE) break;
+  }
+  return rows;
+}
+
 async function connectSupabase() {
-  const { data, error } = await supabase
-    .from('app_data')
-    .select('value')
-    .eq('key', ROW_KEY)
-    .maybeSingle();
-  if (error) throw error;
-  if (data && data.value) {
-    cache = normalize(data.value);
-    console.log('[db] Данные загружены из Supabase');
+  lastSent.clear();
+  const marker = await supabase.from('app_data').select('key').eq('key', CHUNK_MARKER).maybeSingle();
+  if (marker.error) throw marker.error;
+
+  if (marker.data) {
+    // Новый формат: база собирается из кусков
+    cache = assembleChunks(await loadChunkRows());
+    for (const [key, c] of buildChunks(cache)) lastSent.set(key, c.hash);
+    console.log('[db] Данные загружены из Supabase (покусковой формат)');
   } else {
-    // В Supabase пока пусто — одноразово переносим локальный файл, если он есть
-    // (полезно при первом включении Supabase на уже работающем проекте).
-    const fileData = loadFromFile();
-    cache = fileData || defaultData();
+    // Старый формат (одна строка key='db') или пусто — одноразовая миграция в куски.
+    const { data, error } = await supabase.from('app_data').select('value').eq('key', ROW_KEY).maybeSingle();
+    if (error) throw error;
+    let source;
+    if (data && data.value) {
+      cache = normalize(data.value);
+      source = 'старая строка db';
+    } else {
+      const fileData = loadFromFile();
+      cache = fileData || defaultData();
+      source = fileData ? 'локальный файл' : 'пустая база';
+    }
     await upsertOnce(cache);
-    console.log(fileData
-      ? '[db] Supabase был пуст — перенесены данные из локального файла (одноразовая миграция)'
-      : '[db] Инициализирована пустая база в Supabase');
+    const { error: mErr } = await supabase.from('app_data')
+      .upsert({ key: CHUNK_MARKER, value: { migrated_from: source }, updated_at: new Date().toISOString() });
+    if (mErr) throw mErr;
+    console.log('[db] Миграция в покусковой формат выполнена (источник: ' + source + '). Старая строка db сохранена как резервная копия.');
   }
   supabaseReady = true;
   lastSupabaseError = null;
