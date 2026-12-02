@@ -827,22 +827,32 @@ app.post('/api/tests/generate', checkAuth, async (req, res) => {
   }
   const tagSet = new Set(tags);
   const pool = [];
-  const seenText = new Set(); // защита от дублей одного и того же вопроса из разных тестов
+  const poolByText = new Map(); // текст вопроса -> элемент pool (дубли из разных тестов)
+  const normT = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
   Object.values(data.tests)
     .filter(t => t.companyId === req.companyId)
     .forEach(t => {
-      // Карта id → казахская версия вопроса (если у исходного теста перевод ready)
+      // Карта id → казахская версия вопроса. Берём её независимо от статуса теста
+      // («готов» / «устарел»): настоящий перевод остаётся переводом, даже если в тесте
+      // что-то правили. Заглушки (текст равен русскому) не считаем переводом.
       const kkById = {};
-      if (t.translation && t.translation.status === 'ready' && Array.isArray(t.questions_kk)) {
+      if (Array.isArray(t.questions_kk)) {
         t.questions_kk.forEach(kq => { kkById[kq.id] = kq; });
       }
       (t.questions || []).forEach(q => {
-        if ((q.tags || []).some(tag => tagSet.has(tag)) && !seenText.has(q.text)) {
-          seenText.add(q.text);
-          const kk = kkById[q.id] || null;
-          // Тащим KZ вместе с RU: привязка по id внутри исходного теста
-          pool.push({ q, kk });
+        if (!(q.tags || []).some(tag => tagSet.has(tag))) return;
+        let kk = kkById[q.id] || null;
+        if (kk && (!kk.text || normT(kk.text) === normT(q.text))) kk = null;
+        const key = normT(q.text);
+        const prev = poolByText.get(key);
+        if (prev) {
+          // Дубль: если у уже взятой копии нет KZ, а у этой есть — подставляем KZ
+          if (!prev.kk && kk) { prev.kk = kk; prev.q = q; }
+          return;
         }
+        const item = { q, kk };
+        poolByText.set(key, item);
+        pool.push(item);
       });
     });
   if (pool.length === 0) {
@@ -869,6 +879,36 @@ app.post('/api/tests/generate', checkAuth, async (req, res) => {
       image: q.image || null
     };
   });
+
+  // Для вопросов без KZ пробуем взять перевод из общего кэша (или перевести сразу)
+  const missingItems = selected.filter(it => !it.kk || !Array.isArray(it.kk.options) || it.kk.options.length < (it.q.options || []).length);
+  if (missingItems.length > 0) {
+    try {
+      const needTexts = [];
+      missingItems.forEach(it => {
+        needTexts.push(it.q.text);
+        (it.q.options || []).forEach(o => needTexts.push(o));
+        if (it.q.explain) needTexts.push(it.q.explain);
+      });
+      const uniq = [...new Set(needTexts.filter(x => (x || '').toString().trim()))];
+      if (uniq.length > 0 && uniq.length <= 600) await translateBatch(uniq, 'kk');
+      const cache = db.load().translations || {};
+      const tr = (x) => {
+        const c = (x || '').toString();
+        if (!c.trim()) return c;
+        return cache[translationCacheKey(c, 'kk')] || null;
+      };
+      missingItems.forEach(it => {
+        const tText = tr(it.q.text);
+        const tOpts = (it.q.options || []).map(o => tr(o));
+        if (tText && tOpts.every(x => x !== null)) {
+          it.kk = { text: tText, options: tOpts, explain: it.q.explain ? (tr(it.q.explain) || it.q.explain) : '' };
+        }
+      });
+    } catch (e) {
+      console.error('[generate] Не удалось дотянуть перевод для новых вопросов:', e.message);
+    }
+  }
 
   // Собираем questions_kk в том же порядке и с теми же новыми id
   const questions_kk = [];
