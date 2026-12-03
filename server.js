@@ -772,24 +772,105 @@ app.post('/api/tests', checkAuth, async (req, res) => {
 
 app.put('/api/tests/:id', checkAuth, async (req, res) => {
   const { title, questions } = req.body;
-  if (req.company.plan === 'free' && Array.isArray(questions) && questions.length > FREE_MAX_QUESTIONS) {
+  if (!Array.isArray(questions)) return res.status(400).json({ error: 'Нет списка вопросов' });
+  if (req.company.plan === 'free' && questions.length > FREE_MAX_QUESTIONS) {
     return res.status(400).json({ error: `Бесплатный тариф — максимум ${FREE_MAX_QUESTIONS} вопросов в тесте.` });
   }
+  const newQuestions = questions.map((q, i) => ({
+    id: q.id || 'q' + i,
+    text: q.text,
+    options: q.options,
+    correct: q.correct,
+    multi: !!q.multi,
+    tags: Array.isArray(q.tags) ? [...new Set(q.tags.map(t => String(t).trim()).filter(Boolean))] : [],
+    explain: (q.explain || '').toString().trim(),
+    image: sanitizeQuestionImage(q.image)
+  }));
+
+  // --- Сохраняем казахский перевод при редактировании ---
+  // Id вопросов в редакторе присваиваются заново по порядку (q0, q1…), поэтому после
+  // удаления/перестановки старые id перестают совпадать с questions_kk. Сопоставляем
+  // вопросы по содержимому (текст + варианты + пояснение): у неизменённого вопроса
+  // перевод сохраняется, у изменённого — берётся из кэша или переводится заново.
+  const norm = (x) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().toLowerCase();
+  const sig = (q) => norm(q.text) + '|' + (q.options || []).map(norm).join('||') + '|' + norm(q.explain);
+  const cur = safeGet(db.load().tests, req.params.id);
+  if (!cur || cur.companyId !== req.companyId) return res.status(404).json({ error: 'Тест не найден' });
+  const hadKk = Array.isArray(cur.questions_kk) && cur.questions_kk.length > 0 && cur.translation && cur.translation.status !== 'none';
+
+  let kkNew = null;       // массив questions_kk в новом порядке
+  let titleKk = cur.title_kk || '';
+  let allCovered = false;
+  if (hadKk) {
+    const oldKkById = {};
+    cur.questions_kk.forEach(k => { oldKkById[k.id] = k; });
+    const bySig = new Map();
+    (cur.questions || []).forEach(oq => {
+      const k = oldKkById[oq.id];
+      if (k && k.text && norm(k.text) !== norm(oq.text)) bySig.set(sig(oq), k); // заглушки (RU вместо KZ) не считаем
+    });
+    kkNew = newQuestions.map(nq => {
+      const k = bySig.get(sig(nq));
+      if (k && Array.isArray(k.options) && k.options.length >= (nq.options || []).length) {
+        return { id: nq.id, text: k.text, options: (nq.options || []).map((_, j) => (k.options[j] != null ? k.options[j] : nq.options[j])), explain: k.explain || '' };
+      }
+      return null;
+    });
+    // Для изменённых/новых вопросов пробуем кэш или быстрый перевод
+    const missingIdx = kkNew.map((k, i) => (k ? -1 : i)).filter(i => i >= 0);
+    const titleChanged = norm(title) !== norm(cur.title);
+    if (missingIdx.length > 0 || titleChanged) {
+      try {
+        const need = [];
+        missingIdx.forEach(i => {
+          const nq = newQuestions[i];
+          need.push(nq.text);
+          (nq.options || []).forEach(o => need.push(o));
+          if (nq.explain) need.push(nq.explain);
+        });
+        if (titleChanged && title) need.push(title);
+        const uniq = [...new Set(need.filter(x => (x || '').toString().trim()))];
+        if (uniq.length > 0 && uniq.length <= 600) await translateBatch(uniq, 'kk');
+        const cache = db.load().translations || {};
+        const tr = (x) => {
+          const c = (x || '').toString();
+          if (!c.trim()) return c;
+          return cache[translationCacheKey(c, 'kk')] || null;
+        };
+        missingIdx.forEach(i => {
+          const nq = newQuestions[i];
+          const tText = tr(nq.text);
+          const tOpts = (nq.options || []).map(o => tr(o));
+          if (tText && tOpts.every(x => x !== null)) {
+            kkNew[i] = { id: nq.id, text: tText, options: tOpts, explain: nq.explain ? (tr(nq.explain) || nq.explain) : '' };
+          }
+        });
+        if (titleChanged) titleKk = tr(title) || title;
+      } catch (e) {
+        console.error('[update] Не удалось дотянуть перевод при редактировании:', e.message);
+        if (titleChanged) titleKk = title;
+      }
+    }
+    allCovered = kkNew.length > 0 && kkNew.every(Boolean);
+    // Пустые слоты заполняем русским текстом-заглушкой, чтобы id и порядок совпадали
+    kkNew = kkNew.map((k, i) => k || { id: newQuestions[i].id, text: newQuestions[i].text, options: (newQuestions[i].options || []).slice(), explain: newQuestions[i].explain || '' });
+  }
+
   const result = await db.update((data) => {
     const test = safeGet(data.tests, req.params.id);
     if (!test || test.companyId !== req.companyId) return null;
     test.title = title;
-    test.questions = questions.map((q, i) => ({
-      id: q.id || 'q' + i,
-      text: q.text,
-      options: q.options,
-      correct: q.correct,
-      multi: !!q.multi,
-      tags: Array.isArray(q.tags) ? [...new Set(q.tags.map(t => String(t).trim()).filter(Boolean))] : [],
-      explain: (q.explain || '').toString().trim(),
-      image: sanitizeQuestionImage(q.image)
-    }));
-    markTranslationStale(test);
+    test.questions = newQuestions;
+    if (hadKk) {
+      test.questions_kk = kkNew;
+      test.title_kk = titleKk || title;
+      if (!test.translation) test.translation = emptyTranslationMeta();
+      test.translation.status = allCovered ? 'ready' : 'stale';
+      test.translation.updatedAt = Date.now();
+      test.translation.error = allCovered ? null : 'Часть вопросов без казахского перевода. Нажмите «Перевести» или загрузите KZ Excel.';
+    } else {
+      markTranslationStale(test);
+    }
     return test;
   });
   if (!result) return res.status(404).json({ error: 'Тест не найден' });
